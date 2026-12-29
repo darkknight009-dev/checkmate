@@ -2,6 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { applyDiscount } from "./cart.mjs";
 
+test("applies a 10% discount", () => {
+  assert.equal(applyDiscount(20, 10), 18);
+});
+
 test("rejects a negative or over-100 discount", () => {
   assert.throws(() => applyDiscount(20, -1), RangeError);
   assert.throws(() => applyDiscount(20, 101), RangeError);
