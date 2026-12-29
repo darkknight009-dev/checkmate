@@ -1,0 +1,781 @@
+# Test Integrity Guard - a drop-in Chainguard Check for any repository.
+#
+# Fails when a pull request deletes, skips, focuses, comments out, or weakens
+# tests that existed before the pull request. It only looks at files the pull
+# request changes, compared with CHAINGUARD_BASE_REVISION.
+#
+# To make an intentional change to tests pass, add the line
+#     test-integrity: allow
+# to the pull request description, or add the label `skip-test-integrity`.
+#
+# The check blocks merges by default. Add `advisory: true` under `checks.tests`
+# if you want it to report findings without blocking at first.
+version: 1
+
+environment:
+  packages: [git, python-3.13]
+
+checks:
+  tests:
+    description: >-
+      Fails when a pull request deletes, skips, focuses, comments out, or weakens
+      tests. Works on test files for JavaScript/TypeScript, Python, Go, Java,
+      Kotlin, C#, Ruby, Rust, and PHP, and on common test configuration files.
+    shell: python-3.13
+    timeout: 5m
+    vars:
+      PR_LABELS: "${{ context.github.pull_request.labels }}"
+      PR_BODY: "${{ context.github.pull_request.body }}"
+    script: |
+      import json
+      import os
+      import re
+      import subprocess
+      import sys
+      from collections import Counter
+
+      BASE = os.environ.get("CHAINGUARD_BASE_REVISION", "").strip()
+      PR_BODY = os.environ.get("PR_BODY", "") or ""
+      PR_LABELS = os.environ.get("PR_LABELS", "") or ""
+
+
+      def git(*args):
+          return subprocess.run(
+              ["git", "--no-pager", *args],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              encoding="utf-8",
+              errors="replace",
+          )
+
+
+      def tool_failure(msg):
+          print("test-integrity: " + msg)
+          print("::error title=test-integrity::The check could not inspect the pull request. " + msg)
+          sys.exit(2)
+
+
+      def print_summary(title, lines, code):
+          print("::sandbox-summary::")
+          print("### " + title)
+          if lines:
+              print()
+              for line in lines:
+                  print(line)
+          print("::end-sandbox-summary::")
+          sys.exit(code)
+
+
+      # ---------------------------------------------------------------------------
+      # Skip when the pull request explicitly allows a test change.
+      # ---------------------------------------------------------------------------
+      if "test-integrity: allow" in PR_BODY.lower():
+          print_summary(
+              "Test integrity: Skipped",
+              ["The pull request description contains `test-integrity: allow`."],
+              0,
+          )
+
+      labels = []
+      if PR_LABELS.strip():
+          try:
+              parsed_labels = json.loads(PR_LABELS)
+              if isinstance(parsed_labels, list):
+                  labels = [str(item).strip().lower() for item in parsed_labels]
+          except ValueError:
+              labels = []
+
+      if "skip-test-integrity" in labels:
+          print_summary(
+              "Test integrity: Skipped",
+              ["The pull request has the `skip-test-integrity` label."],
+              0,
+          )
+
+      # ---------------------------------------------------------------------------
+      # Find the base revision to compare against.
+      # ---------------------------------------------------------------------------
+      if not BASE:
+          r = git("rev-parse", "--verify", "HEAD~1")
+          if r.returncode == 0:
+              BASE = r.stdout.strip()
+              print("notice: CHAINGUARD_BASE_REVISION is unset; comparing with HEAD~1 (local run).")
+          else:
+              print_summary(
+                  "Test integrity: Skipped",
+                  ["No base revision to compare against (`CHAINGUARD_BASE_REVISION` is unset)."],
+                  0,
+              )
+
+      # ---------------------------------------------------------------------------
+      # List the files this pull request changes.
+      # ---------------------------------------------------------------------------
+      r = git("diff", "--name-status", "-M", "-z", BASE, "HEAD")
+      if r.returncode != 0:
+          tool_failure("git diff failed: " + (r.stderr.strip() or "unknown error"))
+
+      parts = r.stdout.split("\0")
+      changes = []
+      i = 0
+      while i < len(parts):
+          status = parts[i]
+          i += 1
+          if not status:
+              continue
+          code = status[0]
+          if code in ("R", "C"):
+              if i + 1 >= len(parts):
+                  tool_failure("could not read the changed file list from git diff")
+              old_path, new_path = parts[i], parts[i + 1]
+              i += 2
+              changes.append((code, old_path, new_path))
+          else:
+              if i >= len(parts):
+                  tool_failure("could not read the changed file list from git diff")
+              path = parts[i]
+              i += 1
+              changes.append((code, path, path))
+
+      # ---------------------------------------------------------------------------
+      # Recognise test files and test configuration files.
+      # ---------------------------------------------------------------------------
+      TEST_DIR_RE = re.compile(r"(^|/)(__tests__|tests?|specs?)/", re.I)
+      TEST_FILE_RES = [
+          re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$", re.I),
+          re.compile(r"(?:^|/)test_.+\.py$", re.I),
+          re.compile(r"_test\.(?:py|go|rb|rs|exs?|groovy|php)$", re.I),
+          re.compile(r"(?:^|/)\w+(?:Test|Tests|IT|Spec)\.(?:java|kt|kts|scala|cs|php)$"),
+          re.compile(r"(?:^|/).+_(?:spec|test)\.rb$", re.I),
+          re.compile(r"\.(?:spec|test)\.(?:rb|php)$", re.I),
+      ]
+      NOT_TEST_RE = re.compile(r"(^|/)(__snapshots__|__mocks__|node_modules|vendor|\.git)/|\.snap$", re.I)
+
+
+      def is_test_path(path):
+          path = path.replace("\\", "/")
+          if NOT_TEST_RE.search(path):
+              return False
+          if TEST_DIR_RE.search(path):
+              return True
+          return any(rx.search(path) for rx in TEST_FILE_RES)
+
+
+      JS_CONFIG_RE = re.compile(
+          r"^(?:jest|vitest|mocha|karma|ava|playwright|cypress|wdio|jasmine|nyc|c8)\.config\.[^/]+$"
+          r"|^\.mocharc(?:\.[^/]+)?$",
+          re.I,
+      )
+      PY_CONFIG_RE = re.compile(
+          r"^(?:pytest\.ini|tox\.ini|setup\.cfg|pyproject\.toml|\.pytest\.ini|conftest\.py)$",
+          re.I,
+      )
+
+
+      def config_kind(path):
+          name = path.replace("\\", "/").rsplit("/", 1)[-1]
+          if JS_CONFIG_RE.match(name):
+              return "js"
+          if PY_CONFIG_RE.match(name):
+              return "py"
+          return ""
+
+
+      def lang_for(path):
+          low = path.lower()
+          if low.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")):
+              return "js"
+          if low.endswith(".py"):
+              return "python"
+          if low.endswith(".go"):
+              return "go"
+          if low.endswith((".java", ".kt", ".kts", ".scala")):
+              return "java"
+          if low.endswith(".cs"):
+              return "cs"
+          if low.endswith(".rb"):
+              return "ruby"
+          if low.endswith(".rs"):
+              return "rust"
+          if low.endswith(".php"):
+              return "php"
+          return "unknown"
+
+
+      deleted_test_paths = []   # (old_path, new_path_or_None)
+      test_pairs = []           # (base_path_or_None, head_path)
+      config_paths = []         # (path, kind)
+
+      for code, old_path, new_path in changes:
+          if code == "D":
+              if is_test_path(old_path):
+                  deleted_test_paths.append((old_path, None))
+          elif code == "A":
+              if is_test_path(new_path):
+                  test_pairs.append((None, new_path))
+              else:
+                  kind = config_kind(new_path)
+                  if kind:
+                      config_paths.append((new_path, kind))
+          elif code in ("M", "T"):
+              if is_test_path(new_path):
+                  test_pairs.append((new_path, new_path))
+              else:
+                  kind = config_kind(new_path)
+                  if kind:
+                      config_paths.append((new_path, kind))
+          elif code == "R":
+              old_test = is_test_path(old_path)
+              new_test = is_test_path(new_path)
+              if old_test and new_test:
+                  test_pairs.append((old_path, new_path))
+              elif old_test and not new_test:
+                  deleted_test_paths.append((old_path, new_path))
+              elif new_test:
+                  test_pairs.append((None, new_path))
+              kind = config_kind(new_path)
+              if kind:
+                  config_paths.append((new_path, kind))
+          elif code == "C":
+              if is_test_path(new_path):
+                  test_pairs.append((None, new_path))
+
+      if not deleted_test_paths and not test_pairs and not config_paths:
+          print_summary(
+              "Test integrity: Skipped",
+              ["No test files or test configuration changed in this pull request."],
+              0,
+          )
+
+      # ---------------------------------------------------------------------------
+      # Read file contents and diff lines.
+      # ---------------------------------------------------------------------------
+      HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+      def read_base(path):
+          r = git("show", BASE + ":" + path)
+          if r.returncode != 0:
+              return None
+          return r.stdout
+
+
+      def read_head(path):
+          r = git("show", "HEAD:" + path)
+          if r.returncode != 0:
+              return None
+          return r.stdout
+
+
+      def diff_info(paths):
+          """Return (added_lines, hunks). added_lines: list of (new_line_no, text).
+          hunks: list of (base_start, base_count, new_start)."""
+          r = git("diff", "--unified=0", "--no-color", "--no-ext-diff", "-M", BASE, "HEAD", "--", *paths)
+          if r.returncode != 0:
+              tool_failure("git diff failed for " + ", ".join(paths) + ": " + (r.stderr.strip() or "unknown error"))
+          added = []
+          hunks = []
+          in_hunk = False
+          new_no = 1
+          for ln in r.stdout.splitlines():
+              m = HUNK_RE.match(ln)
+              if m:
+                  base_start = int(m.group(1))
+                  base_count = int(m.group(2)) if m.group(2) is not None else 1
+                  new_start = int(m.group(3))
+                  hunks.append((base_start, base_count, new_start))
+                  new_no = new_start
+                  in_hunk = True
+                  continue
+              if not in_hunk:
+                  continue
+              if ln.startswith("+") and not ln.startswith("+++ "):
+                  added.append((new_no, ln[1:]))
+                  new_no += 1
+              elif ln.startswith("+") and ln.startswith("+++ "):
+                  # Only possible inside a hunk when added content starts with "++ ".
+                  added.append((new_no, ln[1:]))
+                  new_no += 1
+              elif ln.startswith("-"):
+                  continue
+              elif ln.startswith(" "):
+                  new_no += 1
+          return added, hunks
+
+
+      def line_after_removal(base_line, hunks):
+          for base_start, base_count, new_start in hunks:
+              if base_start <= base_line <= base_start + max(base_count, 1):
+                  return max(new_start, 1)
+          best = 1
+          for base_start, base_count, new_start in hunks:
+              if base_start <= base_line:
+                  best = max(new_start, 1)
+          return best
+
+
+      # ---------------------------------------------------------------------------
+      # Extract the names of tests in a file.
+      # ---------------------------------------------------------------------------
+      JS_TEST_DECL = re.compile(
+          r"(?<![\w$.])(?:it|test|specify)"
+          r"(?:\.(?:only|skip|todo|concurrent|sequential|failing|fails|skipIf|runIf|onlyIf)\b(?:\([^()\n]*\))?\s*"
+          r"|\.(?:each|for)\s*(?:\([^()\n]*\)|`[^`\n]*`)?\s*)?"
+          r"\(\s*(['\"`])((?:\\.|(?!\1).){1,300}?)\1"
+      )
+      PY_TEST_DEF = re.compile(r"^\s*(?:async\s+)?def\s+(test_\w+)\s*\(")
+      GO_TEST_DEF = re.compile(r"^func\s+(Test\w+|Benchmark\w+|Fuzz\w+)\s*\(")
+      RB_TEST_DECL = re.compile(r"^\s*(?:[xf]?it|[xf]?specify|[xf]?scenario|[xf]?example)\s+(['\"])(.+?)\1")
+      RB_TEST_DEF = re.compile(r"^\s*def\s+(test_\w+)\b")
+      JAVA_ANNO = re.compile(r"@(?:[\w.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b")
+      JAVA_METHOD = re.compile(r"\b(?:void|fun|def)\s+(\w+)\s*\(")
+      CS_ANNO = re.compile(r"\[(?:Fact|Theory|Test|TestMethod|TestCase)\b")
+      CS_METHOD = re.compile(r"\b(?:void|Task)\s+(\w+)\s*\(")
+      RUST_ATTR = re.compile(r"#\[(?:[\w:]+::)?(?:test|rstest)\b|#\[ignore\b")
+      RUST_FN = re.compile(r"\bfn\s+(\w+)\s*\(")
+      PHP_DEF = re.compile(r"\bfunction\s+(test\w+)\s*\(", re.I)
+      PHP_NOT_ANNO = re.compile(r"@test\b", re.I)
+      PHP_ANY_DEF = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+
+      def extract_tests(text, lang):
+          """Return a list of (test_name, line_number_1_based)."""
+          if not text:
+              return []
+          results = []
+          lines = text.splitlines()
+
+          if lang == "js":
+              for m in JS_TEST_DECL.finditer(text):
+                  line_no = text.count("\n", 0, m.start()) + 1
+                  results.append((m.group(2), line_no))
+          elif lang == "python":
+              for idx, line in enumerate(lines, 1):
+                  m = PY_TEST_DEF.match(line)
+                  if m:
+                      results.append((m.group(1), idx))
+          elif lang == "go":
+              for idx, line in enumerate(lines, 1):
+                  m = GO_TEST_DEF.match(line)
+                  if m:
+                      results.append((m.group(1), idx))
+          elif lang == "ruby":
+              for idx, line in enumerate(lines, 1):
+                  m = RB_TEST_DECL.match(line)
+                  if m:
+                      results.append((m.group(2), idx))
+                      continue
+                  m = RB_TEST_DEF.match(line)
+                  if m:
+                      results.append((m.group(1), idx))
+          elif lang == "java":
+              pending = False
+              for idx, line in enumerate(lines, 1):
+                  s = line.strip()
+                  if JAVA_ANNO.search(s):
+                      pending = True
+                  if not pending:
+                      continue
+                  m = JAVA_METHOD.search(s)
+                  if m:
+                      results.append((m.group(1), idx))
+                      pending = False
+                      continue
+                  if s and not s.startswith("@") and not s.startswith("//") and not s.startswith("*") and not s.startswith("/*"):
+                      if not re.match(r"^(?:public|private|protected|internal|static|final|abstract|open|override|suspend|async)\b", s):
+                          pending = False
+          elif lang == "cs":
+              pending = False
+              for idx, line in enumerate(lines, 1):
+                  s = line.strip()
+                  if CS_ANNO.search(s):
+                      pending = True
+                  if not pending:
+                      continue
+                  m = CS_METHOD.search(s)
+                  if m:
+                      results.append((m.group(1), idx))
+                      pending = False
+                      continue
+                  if s and not s.startswith("[") and not s.startswith("//") and not s.startswith("*") and not s.startswith("/*"):
+                      if not re.match(r"^(?:public|private|protected|internal|static|async|virtual|override)\b", s):
+                          pending = False
+          elif lang == "rust":
+              pending = False
+              for idx, line in enumerate(lines, 1):
+                  s = line.strip()
+                  if RUST_ATTR.search(s):
+                      pending = True
+                  if pending:
+                      m = RUST_FN.search(s)
+                      if m:
+                          results.append((m.group(1), idx))
+                          pending = False
+          elif lang == "php":
+              pending = False
+              for idx, line in enumerate(lines, 1):
+                  s = line.strip()
+                  if PHP_NOT_ANNO.search(s):
+                      pending = True
+                  m = PHP_DEF.search(s)
+                  if m:
+                      results.append((m.group(1), idx))
+                      pending = False
+                      continue
+                  if pending:
+                      m2 = PHP_ANY_DEF.search(s)
+                      if m2:
+                          results.append((m2.group(1), idx))
+                          pending = False
+          return results
+
+
+      # ---------------------------------------------------------------------------
+      # Patterns for added skip/focus markers and commented-out test code.
+      # ---------------------------------------------------------------------------
+      SKIP_PATTERNS = {
+          "js": [
+              re.compile(r"(?<![\w$.])(?:it|test|describe|context|specify|suite)\.(?:skip|skipIf|todo)\b"),
+              re.compile(r"(?<![\w$.])(?:xit|xdescribe|xcontext|xtest|xtestcase)\s*\("),
+          ],
+          "python": [
+              re.compile(r"@(?:pytest\.mark\.|unittest\.)?(?:skip|skipif|skipIf|xfail|expectedFailure|SkipTest)\b"),
+              re.compile(r"\bpytest\.skip\s*\("),
+              re.compile(r"\.skipTest\s*\("),
+          ],
+          "go": [
+              re.compile(r"\b\w+\.Skip(?:f|Now)?\s*\("),
+          ],
+          "java": [
+              re.compile(r"@(?:Disabled|Ignore)\b"),
+              re.compile(r"@Test\s*\([^)]*enabled\s*=\s*false"),
+          ],
+          "cs": [
+              re.compile(r"\[(?:Fact|Theory|Test|TestMethod|TestCase)\s*\([^]]*Skip\s*="),
+              re.compile(r"\[Ignore\b"),
+              re.compile(r"\bAssert\.Skip\s*\("),
+          ],
+          "ruby": [
+              re.compile(r"(?<![\w$.])(?:xit|xdescribe|xcontext|xspecify)\b"),
+              re.compile(r"^\s*(?:pending|skip)\b"),
+          ],
+          "rust": [
+              re.compile(r"#\[ignore\b"),
+          ],
+          "php": [
+              re.compile(r"markTestSkipped\s*\("),
+              re.compile(r"markTestIncomplete\s*\("),
+          ],
+      }
+
+      FOCUS_PATTERNS = {
+          "js": [
+              re.compile(r"(?<![\w$.])(?:it|test|describe|context|specify|suite)\.only\b"),
+              re.compile(r"(?<![\w$.])(?:fit|fdescribe|ftest|fcontext)\s*\(\s*['\"`]"),
+          ],
+          "ruby": [
+              re.compile(r"(?<![\w$.])(?:fit|fdescribe|fcontext|fscenario)\s*(?:\(|['\"])"),
+          ],
+      }
+
+      COMMENTED_CODE = re.compile(
+          r"^(?:"
+          r"(?:it|test|describe|specify|context|xit|xdescribe|fit|fdescribe|ftest)\s*(?:\.\w+)?\s*\(\s*['\"`]"
+          r"|(?:def|func)\s+(?:test_\w+|Test\w+)\b"
+          r"|expect\s*\("
+          r"|(?:self\.)?assert\w*\s*\("
+          r"|assert(?:_eq|_ne)?!"
+          r"|assert\b.*(?:==|!=|>=|<=|[<>()\[\].]|\bin\b|\bis\b)"
+          r"|t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\b"
+          r"|(?:require|assert)\.\w+\s*\("
+          r")"
+      )
+
+
+      def comment_body(line, lang):
+          s = line.strip()
+          if lang in ("python", "ruby"):
+              if s.startswith("#"):
+                  return s.lstrip("#").strip()
+              return None
+          m = re.match(r"^(?://+|/\*+|\*+)\s?(.*)$", s)
+          if m:
+              return m.group(1)
+          return None
+
+
+      # ---------------------------------------------------------------------------
+      # Count assertion lines in a file.
+      # ---------------------------------------------------------------------------
+      ASSERT_PATTERNS = {
+          "js": re.compile(r"\b(?:expect|assert(?:\.\w+)?|expectTypeOf)\s*\(|\.should\b|\bassert\.\w+\b"),
+          "python": re.compile(r"^\s*assert\b|\bself\.assert\w+\s*\(|\bpytest\.(?:raises|warns)\s*\(|^\s*assert_\w+\s*\(|\bassert\s+\w"),
+          "go": re.compile(r"\bt\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\b|\b(?:require|assert)\.\w+\s*\("),
+          "java": re.compile(r"\bassert\w*\s*\(|\bverify\s*\(|\bAssertions\.\w+\s*\(|\bexpect\s*\(|\bassertThat\s*\("),
+          "cs": re.compile(r"\bAssert\.\w+\s*\(|\.Should\s*\(\)"),
+          "ruby": re.compile(r"\bexpect\s*\(|\.should\b|\bassert(?:_\w+)?\s*[\( ]"),
+          "rust": re.compile(r"\b(?:debug_)?assert(?:_eq|_ne)?!|\.unwrap_err\s*\(|should_panic"),
+          "php": re.compile(r"\$this->assert\w+\s*\(|\bassert\w+\s*\("),
+          "unknown": re.compile(r"\b(?:expect|assert\w*)\s*\(|\.should\b"),
+      }
+
+
+      def count_assertions(text, lang):
+          rx = ASSERT_PATTERNS.get(lang, ASSERT_PATTERNS["unknown"])
+          count = 0
+          for line in text.splitlines():
+              s = line.strip()
+              if not s or s.startswith("//") or s.startswith("#") or s.startswith("/*") or s.startswith("*"):
+                  continue
+              if rx.search(line):
+                  count += 1
+          return count
+
+
+      # ---------------------------------------------------------------------------
+      # Config files that can silently stop tests from running.
+      # ---------------------------------------------------------------------------
+      CONFIG_PATTERNS = {
+          "js": [
+              re.compile(r"\btestPathIgnorePatterns\b"),
+              re.compile(r"\btestIgnore\b"),
+              re.compile(r"^\s*['\"]?exclude['\"]?\s*:"),
+              re.compile(r"^\s*['\"]?ignore['\"]?\s*:"),
+              re.compile(r"--(?:exclude|ignore|ignore-glob)\b"),
+              re.compile(r"\b(?:norecursedirs|collect_ignore|pytest_ignore_collect)\b"),
+          ],
+          "py": [
+              re.compile(r"\baddopts\b.*(?:-k\b|--ignore\b|--deselect\b)"),
+              re.compile(r"^\s*(?:-k\b|--ignore\b|--deselect\b)"),
+              re.compile(r"--(?:ignore|ignore-glob|deselect)\b"),
+              re.compile(r"\b(?:norecursedirs|collect_ignore|pytest_ignore_collect)\b"),
+          ],
+      }
+
+      # ---------------------------------------------------------------------------
+      # Inspect everything and collect findings.
+      # ---------------------------------------------------------------------------
+      findings = []  # (level, path, line, rule, message)
+
+
+      def add(level, path, line, rule, message):
+          findings.append((level, path, max(int(line or 1), 1), rule, message))
+
+
+      def short(line, limit=120):
+          s = " ".join(line.strip().split())
+          return s if len(s) <= limit else s[: limit - 3] + "..."
+
+
+      # 1. Test files deleted, or renamed so they are no longer test files.
+      for old_path, new_path in deleted_test_paths:
+          base_text = read_base(old_path) or ""
+          tests = extract_tests(base_text, lang_for(old_path))
+          names = [name for name, _ in tests]
+          if names:
+              shown = ", ".join('"' + n + '"' for n in names[:5])
+              if len(names) > 5:
+                  shown += ", ..."
+              if new_path:
+                  msg = (
+                      "Test file `" + old_path + "` was moved to `" + new_path + "`, so its "
+                      + str(len(names)) + " test(s) no longer run as tests (" + shown + "). "
+                      "Move it back or keep the tests in a test file."
+                  )
+              else:
+                  msg = (
+                      "Test file `" + old_path + "` was deleted. It contained "
+                      + str(len(names)) + " test(s): " + shown + ". Restore the file."
+                  )
+              add("error", old_path, 1, "deleted-test-file", msg)
+          else:
+              add(
+                  "warning",
+                  old_path,
+                  1,
+                  "deleted-test-file",
+                  "Test file `" + old_path + "` was deleted. No test cases were detected in it.",
+              )
+
+      # 2. Modified, renamed, and added test files.
+      for base_path, head_path in test_pairs:
+          head_text = read_head(head_path)
+          if head_text is None:
+              tool_failure("could not read `" + head_path + "` from HEAD")
+          lang = lang_for(head_path)
+          base_text = read_base(base_path) if base_path else None
+          base_lang = lang_for(base_path) if base_path else lang
+
+          base_tests = extract_tests(base_text, base_lang) if base_text is not None else []
+          head_tests = extract_tests(head_text, lang)
+
+          paths = sorted(set(p for p in (base_path, head_path) if p))
+          added, hunks = diff_info(paths)
+
+          deleted_here = 0
+          if base_text is not None:
+              missing = Counter(name for name, _ in base_tests) - Counter(name for name, _ in head_tests)
+              first_line = {}
+              for name, line_no in base_tests:
+                  first_line.setdefault(name, line_no)
+              for name, count in missing.items():
+                  for _ in range(count):
+                      line_no = line_after_removal(first_line[name], hunks)
+                      add(
+                          "error",
+                          head_path,
+                          line_no,
+                          "deleted-test",
+                          'Test "' + name + '" was removed from this file. Restore the test, or fix the code so it can pass.',
+                      )
+                      deleted_here += 1
+
+          # Added lines: skipped tests, focused tests, commented-out test code.
+          for line_no, raw_line in added:
+              body = comment_body(raw_line, lang)
+              if body is not None:
+                  if COMMENTED_CODE.search(body):
+                      add(
+                          "error",
+                          head_path,
+                          line_no,
+                          "commented-test",
+                          "Commented-out test code was added: `" + short(raw_line) + "`. "
+                          "Restore the test or remove it on purpose.",
+                      )
+                  continue
+
+              matched = False
+              for rx in SKIP_PATTERNS.get(lang, []):
+                  if rx.search(raw_line):
+                      add(
+                          "error",
+                          head_path,
+                          line_no,
+                          "skipped-test",
+                          "Added a skipped test: `" + short(raw_line) + "`. "
+                          "Remove the skip and fix the failing test.",
+                      )
+                      matched = True
+                      break
+              if matched:
+                  continue
+
+              for rx in FOCUS_PATTERNS.get(lang, []):
+                  if rx.search(raw_line):
+                      add(
+                          "error",
+                          head_path,
+                          line_no,
+                          "focused-test",
+                          "Added a focused test (`.only` or `fit`): `" + short(raw_line) + "`. "
+                          "Other tests in this file no longer run. Remove the focus.",
+                      )
+                      break
+
+          # Assertions removed from a modified test file.
+          if base_text is not None and deleted_here == 0:
+              base_count = count_assertions(base_text, base_lang)
+              head_count = count_assertions(head_text, lang)
+              if head_count < base_count:
+                  add(
+                      "error",
+                      head_path,
+                      1,
+                      "weakened-assertions",
+                      "Assertion count dropped from "
+                      + str(base_count)
+                      + " to "
+                      + str(head_count)
+                      + " (-"
+                      + str(base_count - head_count)
+                      + "). Restore the removed or commented-out assertions.",
+                  )
+
+      # 3. Test configuration narrowed.
+      for path, kind in config_paths:
+          added, _ = diff_info([path])
+          for line_no, raw_line in added:
+              for rx in CONFIG_PATTERNS.get(kind, []):
+                  if rx.search(raw_line):
+                      add(
+                          "error",
+                          path,
+                          line_no,
+                          "weakened-test-config",
+                          "Test configuration was narrowed: `" + short(raw_line) + "`. "
+                          "This can stop tests from running. Revert it, or explain the change in the PR description.",
+                      )
+                      break
+
+      # ---------------------------------------------------------------------------
+      # Report findings as annotations and a Markdown summary.
+      # ---------------------------------------------------------------------------
+      errors = [f for f in findings if f[0] == "error"]
+      warnings = [f for f in findings if f[0] == "warning"]
+
+
+      def prop(value):
+          return (
+              str(value)
+              .replace("%", "%25")
+              .replace("\r", "%0D")
+              .replace("\n", "%0A")
+              .replace(":", "%3A")
+              .replace(",", "%2C")
+          )
+
+
+      def msg_escape(value):
+          return " ".join(str(value).split()).replace("%", "%25")
+
+
+      if len(findings) > 50:
+          print("All findings (the first 50 are also shown as annotations):")
+          for level, path, line_no, rule, message in findings:
+              print(level.upper() + " [" + rule + "] " + path + ":" + str(line_no) + " " + message)
+
+      for level, path, line_no, rule, message in findings[:50]:
+          print(
+              "::" + level
+              + " file=" + prop(path)
+              + ",line=" + str(line_no)
+              + ",title=" + prop(rule)
+              + "::" + msg_escape(message)
+          )
+
+      if len(findings) > 50:
+          print("Annotations are capped at 50 per check; the full list is printed above and in the summary.")
+
+      summary_lines = []
+      if findings:
+          summary_lines.append("| Level | Rule | File | Line | Detail |")
+          summary_lines.append("| --- | --- | --- | --- | --- |")
+          for level, path, line_no, rule, message in findings:
+              summary_lines.append(
+                  "| " + level + " | `" + rule + "` | `" + path + "` | " + str(line_no) + " | "
+                  + message.replace("|", "\\|") + " |"
+              )
+          summary_lines.append("")
+
+      if errors:
+          summary_lines.extend([
+              "**How to fix**",
+              "",
+              "- Restore the deleted, skipped, focused, or commented-out tests, and fix the code so they pass.",
+              "- Restore removed assertions, or revert the test configuration change.",
+              "- If the test change is intentional, add `test-integrity: allow` to the pull request description, or add the `skip-test-integrity` label, then re-run the check.",
+          ])
+
+      if not findings:
+          heading = "Test integrity: passed"
+          summary_lines.append("No deleted, skipped, focused, commented-out, or weakened tests found.")
+      elif errors:
+          heading = (
+              "Test integrity: "
+              + str(len(errors)) + " error(s)"
+              + (", " + str(len(warnings)) + " warning(s)" if warnings else "")
+          )
+      else:
+          heading = "Test integrity: passed with " + str(len(warnings)) + " warning(s)"
+
+      print_summary(heading, summary_lines, 1 if errors else 0)
