@@ -4,6 +4,8 @@ A drop-in [Chainguard Checks](https://www.chainguard.dev/docs/chainguard/checks)
 
 On a pull request it appears as `presubmit / test-integrity / tests`.
 
+It is for teams that use coding agents, and for maintainers who review their pull requests. The Check was written from scratch for this project; it is not a fork of an example Check.
+
 Your coding agent can fix its own work from the annotation: every finding names the file, the line, and what to restore.
 
 ## What it catches
@@ -62,6 +64,14 @@ chainctl checks validate .
 ```
 
 Commit, push, and open a pull request to see it run.
+
+### Reuse test
+
+I copied the Check with the `curl` command above into a second repository (a small Python project) and changed nothing in the Check. The results:
+
+- A pull request that changed only `NOTES.md` passed as **Skipped**.
+- A pull request that removed `test_empty` from `tests/test_slug.py` failed with `deleted-test` on line 6.
+- A pull request that restored the test and added a new one passed as **Test integrity: passed**.
 
 ### Make it block merges
 
