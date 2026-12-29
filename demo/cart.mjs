@@ -5,5 +5,5 @@ export function applyDiscount(total, percent) {
   if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
     throw new RangeError("percent must be between 0 and 100");
   }
-  return Math.round((total - percent) * 100) / 100;
+  return Math.round(total * (100 - percent)) / 100;
 }
