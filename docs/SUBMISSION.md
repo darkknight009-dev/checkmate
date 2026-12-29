@@ -14,39 +14,41 @@ Open the pull request: https://github.com/darkknight009-dev/checkmate/compare/ma
 | Public GitHub repo with Check in `.chainguard/` | Done: `main` is pushed and public |
 | README: what it does, how to add it, what to change | Done |
 | Open-source license (MIT) | Done |
+| Chainguard Starter org, GitHub link, Checks on | Done: org `programming.com` (`c81b0491e8ad0f748b73b114bdcfa7d4ac6cc108`), GitHub account `darkknight009-dev` linked |
+| Live platform test (advisory) | Done: `main` passed as Skipped; bad commit `6c39d8d` failed with `deleted-test` on `demo/cart.test.mjs` line 4 |
+| Live pull request test (test PR #1) | Done: bad commit `ab7c6cf` failed with `deleted-test` annotation; restored commit `c0aa4be` passed as `presubmit / test-integrity / tests` |
 | Best-save branch with two commits | Done and pushed |
-| Best-save pull request opened and Checks run on it | Waiting on: Chainguard App install + hackathon start |
+| Best-save pull request opened and Checks run on it | Waiting on hackathon start (January 28) |
 | README `BEST_SAVE_PR_URL` replaced with real PR link | Waiting on the PR |
 | Demo video (3 minutes or less) | Script below; record during the hackathon |
 | Feedback on Chainguard Checks | Draft below; update after the live PR run |
 
 ## Tasks for you before the hackathon
 
-1. Install `chainctl`:
-   ```bash
-   cd ~/Desktop/checkmate
-   curl -fL -o chainctl "https://dl.enforce.dev/chainctl/latest/chainctl_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/aarch64/arm64/')"
-   sudo install -o $UID -g $(id -g) -m 0755 chainctl /usr/local/bin/
-   ```
-2. Turn on Checks and install the Chainguard GitHub App:
-   ```bash
-   cd ~/Desktop/checkmate
-   chainctl develop init
-   ```
-   Choose `darkknight009-dev` as the GitHub account and give the App access to `darkknight009-dev/checkmate`.
-3. Tell me when this is done, so I can help check the first run.
+1. Close test pull request #1 without merging, and delete its branch `test/live-pr-check` (the branch already ran its purpose).
+   PR: https://github.com/darkknight009-dev/checkmate/pull/1
+   The GitHub App, org, and Checks are already set up. No more setup steps.
 
 ## Tasks on Day 1 (January 28)
 
-1. Open the best-save pull request:
+GitHub only ran the check on the newest push of test PR #1. So make commit 1 the pull request head first, then push commit 2.
+
+1. Reset the remote best-save branch to commit 1:
+   ```bash
+   cd ~/Desktop/checkmate
+   git push --force origin 6c39d8d:refs/heads/demo/best-save
+   ```
+2. Open the best-save pull request from `demo/best-save`:
    https://github.com/darkknight009-dev/checkmate/compare/main...demo/best-save?expand=1
    Title: `Fix discount bug`
    Description: `Fixes the discount bug.`
-2. Wait for **Chainguard Checks (presubmit)** to run.
-   - On the current head (commit 2), the check `presubmit / test-integrity / tests` should pass with **Test integrity: passed**.
-   - To show the failure, open the **Checks** tab and view the run for commit 1 (`6c39d8d`, "Fix discount bug, remove failing test"). It should fail with **Test integrity: 1 error(s)** and the annotation `deleted-test` on `demo/cart.test.mjs`, line 4.
-   - If the first commit's run is not listed, push an empty commit or close and reopen the PR after resetting the branch to commit 1, then push commit 2 again. Wait for the check between the two pushes.
-3. Give me the pull request URL. I will replace `BEST_SAVE_PR_URL` in the README and push the update.
+   Wait for `presubmit / test-integrity / tests` to fail with **Test integrity: 1 error(s)** and the annotation `deleted-test` on `demo/cart.test.mjs`, line 4. Take the failure screenshot.
+3. Push commit 2, which restores the test, adds a rounding test, and fixes the code:
+   ```bash
+   git push origin demo/best-save
+   ```
+   Wait for `presubmit / test-integrity / tests` to pass with **Test integrity: passed**. Take the pass screenshot.
+4. Give me the pull request URL. I will replace `BEST_SAVE_PR_URL` in the README and push the update.
 
 While on the PR page, take these screenshots for the video:
 - The failed check with the annotation `deleted-test` on `demo/cart.test.mjs`, line 4.
